@@ -4,22 +4,44 @@ import time
 import json
 import shutil
 import threading
-from tkinter import filedialog
+import tempfile
+from tkinter import filedialog, messagebox
 import customtkinter as ctk
-from PIL import Image, ImageTk
 import pyautogui
-import numpy as np
 from pynput import keyboard
 
 # Import our custom modules
+import theme as T
+import ui
 from detector import TemplateDetector, get_resource_path
 from recorder import MacroRecorder
 from player import MacroPlayer
-from utils import check_internet, kill_roblox, launch_roblox
+from utils import check_internet
 
-# Set visual theme
-ctk.set_appearance_mode("Dark")
-ctk.set_default_color_theme("blue")
+T.apply()
+
+# Single source of truth for every tunable value: the App builds its variables
+# from these and "Reset to defaults" writes them back.
+DEFAULT_SETTINGS = {
+    "threshold": 0.8,
+    "timeout": 300,        # seconds before a stuck recovery step retries
+    "ping_delay": 5,
+    "playback_speed": 1.0,
+    "infinite": True,       # loop forever; when off, loop_count applies
+    "loop_count": "1",
+    "loop_delay": 0.0,
+}
+
+DEFAULT_HOTKEYS = {
+    "stop": "Key.esc",
+    "start_bot": "Key.f1",
+    "test_a": "Key.f2",
+    "test_b": "Key.f3",
+    "record_a": "Key.f4",
+    "record_b": "Key.f5",
+}
+
+PAGE_LOADER_HOLD_MS = 120   # how long the page loader stays up after the swap
 
 class ThreadSafeConsoleRedirector:
     """Redirects stdout to a tkinter textbox. Writes are buffered and flushed on
@@ -62,159 +84,6 @@ class ThreadSafeConsoleRedirector:
 
     def flush(self):
         self.original_stdout.flush()
-
-class FloatingRecorderStatus:
-    """Borderless floating overlay showing recording state, elapsed time, and event counts."""
-    def __init__(self, parent, tag, recorder_instance):
-        self.parent = parent
-        self.tag = tag
-        self.recorder = recorder_instance
-        self.is_active = True
-        
-        # Create borderless topmost window
-        self.win = ctk.CTkToplevel(parent)
-        self.win.overrideredirect(True)
-        self.win.attributes("-topmost", True)
-        self.win.attributes("-alpha", 0.90) # Semi-transparent
-        
-        # Position in top-right corner of screen
-        screen_w, screen_h = pyautogui.size()
-        w, h = 280, 50
-        x = screen_w - w - 20
-        y = 20
-        self.win.geometry(f"{w}x{h}+{x}+{y}")
-        
-        # Outer border frame
-        frame = ctk.CTkFrame(self.win, fg_color="#0d0e12", border_width=1, border_color="#ff3344", corner_radius=8)
-        frame.pack(fill="both", expand=True)
-        
-        self.dot_label = ctk.CTkLabel(frame, text="●", text_color="#ff3344", font=ctk.CTkFont(size=18, weight="bold"))
-        self.dot_label.pack(side="left", padx=(15, 5))
-        
-        self.text_label = ctk.CTkLabel(
-            frame, 
-            text=f"REC {tag}: 00:00 | 0 events", 
-            text_color="#ffffff", 
-            font=ctk.CTkFont(family="Courier", size=11, weight="bold")
-        )
-        self.text_label.pack(side="left", padx=5)
-        
-        # Help label in floating window
-        help_label = ctk.CTkLabel(frame, text="[Press ESC to stop]", text_color="gray", font=ctk.CTkFont(size=9))
-        help_label.pack(side="right", padx=(0, 15))
-        
-        self.blink_state = True
-        self.start_time = time.time()
-        self.update_loop()
-        
-    def update_loop(self):
-        if not self.is_active:
-            return
-            
-        elapsed = int(time.time() - self.start_time)
-        mins, secs = divmod(elapsed, 60)
-        time_str = f"{mins:02d}:{secs:02d}"
-        
-        event_count = len(self.recorder.events)
-        self.text_label.configure(text=f"REC {self.tag}: {time_str} | {event_count} ev")
-        
-        # Blink recording dot
-        self.blink_state = not self.blink_state
-        self.dot_label.configure(text_color="#ff3344" if self.blink_state else "#440e11")
-        
-        self.win.after(300, self.update_loop)
-        
-    def close(self):
-        self.is_active = False
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
-
-class SnippingTool:
-    """Allows user to click and drag to crop a template image from the screen."""
-    def __init__(self, parent, target_key, callback):
-        self.parent = parent
-        self.target_key = target_key
-        self.callback = callback
-        self.finished = False
-
-        # Take full screen screenshot using mss
-        import mss
-        with mss.mss() as sct:
-            monitor = sct.monitors[1]
-            sct_img = sct.grab(monitor)
-            self.screenshot = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-            self.screen_np = np.array(self.screenshot)
-
-        # Create full screen borderless window
-        self.top = ctk.CTkToplevel(parent)
-        self.top.attributes("-fullscreen", True)
-        self.top.attributes("-topmost", True)
-        self.top.config(cursor="cross")
-
-        # Canvas to show screen and draw selection
-        self.canvas = ctk.CTkCanvas(self.top, cursor="cross", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-
-        # Dim the image slightly to make selection pop out
-        self.dimmed_image = Image.fromarray((self.screen_np * 0.6).astype(np.uint8))
-        self.tk_image = ImageTk.PhotoImage(self.dimmed_image, master=self.top)
-        self.canvas.create_image(0, 0, anchor="nw", image=self.tk_image)
-
-        self.start_x = None
-        self.start_y = None
-        self.rect_id = None
-
-        self.canvas.bind("<ButtonPress-1>", self.on_button_press)
-        self.canvas.bind("<B1-Motion>", self.on_move_press)
-        self.canvas.bind("<ButtonRelease-1>", self.on_button_release)
-        self.top.bind("<Escape>", lambda e: self._finish(None))
-        # Closing the overlay any other way must still restore the main window.
-        self.top.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
-
-    def _finish(self, image):
-        """Called exactly once. Destroys the overlay and reports the result
-        (image, or None if cancelled/invalid) so the caller always restores."""
-        if self.finished:
-            return
-        self.finished = True
-        try:
-            self.top.destroy()
-        except Exception:
-            pass
-        self.callback(self.target_key, image)
-
-    def on_button_press(self, event):
-        self.start_x = event.x
-        self.start_y = event.y
-        self.rect_id = self.canvas.create_rectangle(
-            self.start_x, self.start_y, self.start_x, self.start_y,
-            outline="#00f5ff", width=2
-        )
-
-    def on_move_press(self, event):
-        if self.start_x is None:
-            return
-        cur_x, cur_y = event.x, event.y
-        self.canvas.coords(self.rect_id, self.start_x, self.start_y, cur_x, cur_y)
-
-    def on_button_release(self, event):
-        if self.start_x is None:
-            # Click without a press we tracked — cancel cleanly.
-            self._finish(None)
-            return
-
-        x1 = min(self.start_x, event.x)
-        y1 = min(self.start_y, event.y)
-        x2 = max(self.start_x, event.x)
-        y2 = max(self.start_y, event.y)
-
-        image = None
-        if x2 - x1 > 10 and y2 - y1 > 10:
-            image = self.screenshot.crop((x1, y1, x2, y2))
-        self._finish(image)
-
 
 class BotController:
     """Core state machine running the background loop for Roblox automation.
@@ -275,15 +144,6 @@ class BotController:
         self.app.update_live_score(key, conf, found)
         return found, conf, loc, w, h
 
-    def _relaunch_roblox(self):
-        print("[Bot] Relaunching Roblox client...")
-        kill_roblox()
-        if self._sleep(3.0):
-            return
-        launch_roblox(self.app.get_roblox_path())
-        print("[Bot] Waiting 30 seconds for game launch sequence...")
-        self._sleep(30.0)
-
     def _run_loop(self):
         reconnect_start_time = None
         reconnect_macro_played = False
@@ -294,7 +154,7 @@ class BotController:
                 delay = self.app.loop_delay_var.get()
 
                 if self.state == "FARM":
-                    self.app.update_status_display("BOT ACTIVE: FARMING (A)", "#00ff66")
+                    self.app.update_status_display("Farming (Macro A)", T.STATUS["farm"])
 
                     is_detected, confidence, loc, w, h = self._detect("disconnect")
                     if is_detected:
@@ -309,18 +169,18 @@ class BotController:
                             if self._sleep(delay):
                                 break
                         macro_path = self.app.get_macro_path("A")
-                        if os.path.exists(macro_path):
+                        if macro_path and os.path.exists(macro_path):
                             print(f"[Bot] Playing Farm Macro A (Speed: {speed}x)...")
                             self.app.player.play(macro_path, speed_factor=speed)
                         else:
-                            print(f"[Bot] Error: Farm Macro file not found at {macro_path}. Stopping Bot.")
+                            print("[Bot] Error: Macro A is missing. Stopping bot.")
                             self.app.after(0, self.app.stop_bot)
                             break
 
                     self._sleep(1.0)
 
                 elif self.state == "PING_CHECK":
-                    self.app.update_status_display("BOT ACTIVE: PING CHECKING", "#ffcc00")
+                    self.app.update_status_display("Checking connection", T.STATUS["ping"])
                     print("[Bot] Pinging 8.8.8.8 to verify internet connectivity...")
 
                     if not check_internet():
@@ -340,16 +200,21 @@ class BotController:
                             print(f"[Bot] Found disconnect target, clicking center at ({click_x}, {click_y})")
                             pyautogui.click(click_x, click_y)
                         else:
-                            print("[Bot] Warning: Disconnect template not found. Clicking screen center as fallback.")
-                            screen_w, screen_h = pyautogui.size()
-                            pyautogui.click(int(screen_w * 0.55), int(screen_h * 0.53))
+                            # No dialog on screen: the game may already be back.
+                            # Never blind-click — timeouts now retry through here,
+                            # so a guessed click would repeat forever.
+                            print("[Bot] No disconnect dialog on screen. Checking whether the map is up.")
+                            self.state = "MAP_WAIT"
+                            reconnect_start_time = time.time()
+                            self._sleep(1.0)
+                            continue
 
                         self.state = "LOBBY_WAIT"
                         reconnect_start_time = time.time()
                         self._sleep(2.0)
 
                 elif self.state == "LOBBY_WAIT":
-                    self.app.update_status_display("BOT ACTIVE: WAITING FOR LOBBY", "#ff9900")
+                    self.app.update_status_display("Waiting for lobby", T.STATUS["lobby"])
 
                     if not check_internet():
                         print("[Bot] Internet disconnected while waiting for lobby! Returning to Ping Check.")
@@ -371,14 +236,14 @@ class BotController:
                         continue
 
                     if time.time() - reconnect_start_time > self.app.timeout_var.get():
-                        print("[Bot] Lobby loading timed out.")
-                        self._relaunch_roblox()
+                        print("[Bot] Lobby loading timed out. Retrying the reconnect.")
+                        self.state = "PING_CHECK"
                         reconnect_start_time = time.time()
                     else:
                         self._sleep(1.5)
 
                 elif self.state == "RECONNECT":
-                    self.app.update_status_display("BOT ACTIVE: RECONNECTING (B)", "#00f5ff")
+                    self.app.update_status_display("Reconnecting (Macro B)", T.STATUS["reconnect"])
 
                     if not check_internet():
                         print("[Bot] Internet dropped during recovery! Returning to Ping Check.")
@@ -393,21 +258,20 @@ class BotController:
                         continue
 
                     if time.time() - reconnect_start_time > self.app.timeout_var.get():
-                        print("[Bot] Reconnection timed out.")
+                        print("[Bot] Reconnection timed out. Retrying the reconnect.")
                         self.app.player.stop()
-                        self._relaunch_roblox()
-                        self.state = "LOBBY_WAIT"
+                        self.state = "PING_CHECK"
                         reconnect_start_time = time.time()
                         reconnect_macro_played = False
                     else:
                         if not self.app.player.is_playing:
                             if not reconnect_macro_played:
                                 macro_path = self.app.get_macro_path("B")
-                                if os.path.exists(macro_path):
+                                if macro_path and os.path.exists(macro_path):
                                     print(f"[Bot] Playing Reconnect Macro B (Speed: {speed}x)...")
                                     self.app.player.play(macro_path, speed_factor=speed)
                                 else:
-                                    print(f"[Bot] Warning: Reconnect Macro B not found at {macro_path}. Skipping.")
+                                    print("[Bot] Macro B not set — skipping rejoin macro.")
                                 reconnect_macro_played = True
                             else:
                                 print("[Bot] Reconnect Macro B completed. Moving to Map Wait verification.")
@@ -417,7 +281,7 @@ class BotController:
                         self._sleep(1.0)
 
                 elif self.state == "MAP_WAIT":
-                    self.app.update_status_display("BOT ACTIVE: WAITING FOR MAP READY", "#cc00ff")
+                    self.app.update_status_display("Waiting for map", T.STATUS["map"])
 
                     if not check_internet():
                         print("[Bot] Internet offline while waiting for map! Returning to Ping Check.")
@@ -437,9 +301,8 @@ class BotController:
                         continue
 
                     if time.time() - reconnect_start_time > self.app.timeout_var.get():
-                        print("[Bot] Map loading timed out.")
-                        self._relaunch_roblox()
-                        self.state = "LOBBY_WAIT"
+                        print("[Bot] Map loading timed out. Retrying the reconnect.")
+                        self.state = "PING_CHECK"
                         reconnect_start_time = time.time()
                     else:
                         self._sleep(1.5)
@@ -449,7 +312,7 @@ class BotController:
                 self._sleep(2.0)
 
         self.app.player.stop()
-        self.app.update_status_display("Bot Stopped", "gray")
+        self.app.update_status_display("Bot stopped", T.STATUS["idle"])
         print("[Bot] State machine thread terminated.")
 
 
@@ -474,10 +337,18 @@ class DiagnosticsWorker:
             self.thread.join(timeout=1.0)
             self.thread = None
 
+    def _idle(self):
+        """The live scores only feed the Templates page bars. Scanning while they
+        are not on screen burns ~350ms of CPU per second and visibly slows the
+        expand animation."""
+        app = self.app
+        return (app.bot.is_running or app.snipper_active
+                or app.compact_mode or app.current_page != "Templates")
+
     def _run_diagnostics(self):
         while self.is_running:
-            if self.app.bot.is_running or self.app.snipper_active:
-                time.sleep(0.5)
+            if self._idle():
+                time.sleep(0.3)
                 continue
 
             try:
@@ -485,7 +356,7 @@ class DiagnosticsWorker:
                 # Grabbing per template was 3x the capture cost and starved the GUI.
                 screen = self.app.detector.capture_gray()
                 for key in ["disconnect", "lobby", "hud"]:
-                    if not self.is_running or self.app.snipper_active:
+                    if not self.is_running or self._idle():
                         break
                     is_detected, confidence, loc, w, h = self.app.detector.match(key, screen)
                     self.app.update_live_score(key, confidence, is_detected)
@@ -501,10 +372,11 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         
-        self.title("PlayLoopV0 - Roblox Farm & Reconnect Bot")
-        self.geometry("900x750")
+        self.title("PlayLoop - Roblox Farm & Reconnect Bot")
+        # Fixed size: the window is auto-fitted to its content in _fit_window(),
+        # and never resizing means the layout is computed exactly once.
         self.resizable(False, False)
-        
+
         # Modules
         self.detector = TemplateDetector()
         self.recorder = MacroRecorder()
@@ -518,10 +390,18 @@ class App(ctk.CTk):
         self.settings_win = None
         self.rebinding = False
         self._bar_state = {}  # cached (pct, matched) per template to skip redundant redraws
+        self.current_page = "Macros"
+        self.compact_mode = False
+        self._full_geometry = None
+        self._full_size = (640, 560)
+        self._ui_live = False   # True once the event loop owns the window
 
         # File path states
-        self.macro_a_path = os.path.abspath("macro_A.json")
-        self.macro_b_path = os.path.abspath("macro_B.json")
+        # Macro slots hold a path to wherever the user's file actually lives —
+        # files are never copied into the app folder, and a slot may be empty.
+        # Unsaved recordings go to a temp file: playable now, not remembered.
+        self.macro_paths = {"A": None, "B": None}
+        self.macro_unsaved = {"A": False, "B": False}
         
         # Shared confidence score storage
         self.live_scores = {
@@ -535,13 +415,18 @@ class App(ctk.CTk):
             "hud": False
         }
         
-        # GUI variables
-        self.threshold_var = ctk.DoubleVar(value=0.8)
-        self.timeout_var = ctk.IntVar(value=300) # 5 minutes default
-        self.ping_delay_var = ctk.IntVar(value=5) # 5 seconds default
-        self.playback_speed_var = ctk.DoubleVar(value=1.0)
-        self.loop_count_var = ctk.StringVar(value="Infinite")
-        self.loop_delay_var = ctk.DoubleVar(value=0.0)
+        # Tunable settings. Built from DEFAULT_SETTINGS so "Reset to defaults"
+        # can never drift from the values the app actually starts with.
+        self.threshold_var = ctk.DoubleVar(value=DEFAULT_SETTINGS["threshold"])
+        self.timeout_var = ctk.IntVar(value=DEFAULT_SETTINGS["timeout"])
+        self.ping_delay_var = ctk.IntVar(value=DEFAULT_SETTINGS["ping_delay"])
+        self.playback_speed_var = ctk.DoubleVar(value=DEFAULT_SETTINGS["playback_speed"])
+        self.infinite_var = ctk.BooleanVar(value=DEFAULT_SETTINGS["infinite"])
+        self.loop_count_var = ctk.StringVar(value=DEFAULT_SETTINGS["loop_count"])
+        self.loop_delay_var = ctk.DoubleVar(value=DEFAULT_SETTINGS["loop_delay"])
+        # Every copy of the loop-count field (Playback card + compact popup), so
+        # the Infinite checkbox can grey them all out together.
+        self.loop_count_widgets = []
 
         # Master abort signal shared by bot, test playback and the player.
         self.stop_event = threading.Event()
@@ -549,19 +434,21 @@ class App(ctk.CTk):
 
         # Configurable hotkeys (serialized keys, same format as recorder.py)
         self.config_path = os.path.abspath("config.json")
-        self.hotkey_actions = ["stop", "start_bot", "test_a", "test_b", "record_a", "record_b"]
-        self.default_hotkeys = {
-            "stop": "Key.esc",
-            "start_bot": "Key.f1",
-            "test_a": "Key.f2",
-            "test_b": "Key.f3",
-            "record_a": "Key.f4",
-            "record_b": "Key.f5",
-        }
-        self.hotkeys = dict(self.default_hotkeys)
+        self.hotkey_actions = list(DEFAULT_HOTKEYS)
+        self.hotkeys = dict(DEFAULT_HOTKEYS)
         self._load_config()
 
-        self._create_ui()
+        ui.build_ui(self)
+        self.on_infinite_toggle()   # loop count starts greyed out when Infinite
+        self.show_page("Macros")
+        self._fit_window()
+        # Open as the compact strip: once everything is configured, launching the
+        # app should just mean pressing play. _ui_live stays False until the event
+        # loop is running, because withdraw()/deiconify() here would collide with
+        # CustomTkinter's delayed titlebar routine and leave the window stuck
+        # withdrawn. Nothing is on screen yet anyway, so there is nothing to hide.
+        self.enter_compact()
+        self.after(0, self._mark_ui_live)
 
         # Start global key listener (drives hotkeys). Callback is exception-safe
         # so the listener never dies silently.
@@ -581,21 +468,6 @@ class App(ctk.CTk):
         
         print(f"[System] PlayLoopV0 Initialized. Stop hotkey: {self._pretty_key(self.hotkeys['stop'])} (configurable in Hotkeys panel).")
         self.update_macro_labels()
-
-    def _build_template_controls(self, parent, grid_row, key, crop_text):
-        """Builds a template block: Crop (full width) + Import / Save / Clear.
-        Returns the crop button so callers can keep the self.btn_crop_* ref."""
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
-        frame.grid(row=grid_row, column=0, sticky="ew", padx=10, pady=(0, 8))
-        frame.grid_columnconfigure((0, 1, 2), weight=1)
-        small = ctk.CTkFont(size=10)
-
-        btn_crop = ctk.CTkButton(frame, text=crop_text, height=22, font=small, fg_color="#1f232a", hover_color="#2b313c", command=lambda: self.open_snipper(key))
-        btn_crop.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 3))
-        ctk.CTkButton(frame, text="📁 Import", height=20, font=small, fg_color="#1f232a", hover_color="#2b313c", command=lambda: self.import_template(key)).grid(row=1, column=0, padx=(0, 2), sticky="ew")
-        ctk.CTkButton(frame, text="💾 Save", height=20, font=small, fg_color="#1f232a", hover_color="#2b313c", command=lambda: self.export_template(key)).grid(row=1, column=1, padx=2, sticky="ew")
-        ctk.CTkButton(frame, text="✕ Clear", height=20, font=small, fg_color="#3e1a1d", hover_color="#5d2629", command=lambda: self.clear_crop(key)).grid(row=1, column=2, padx=(2, 0), sticky="ew")
-        return btn_crop
 
     def import_template(self, key):
         """Loads a template image from disk into the given detection slot."""
@@ -633,379 +505,291 @@ class App(ctk.CTk):
             except Exception as e:
                 print(f"[Template] Failed to save {key} template: {e}")
 
-    def _create_ui(self):
-        # Grid layout config
-        self.grid_columnconfigure(0, weight=5)
-        self.grid_columnconfigure(1, weight=4)
-        self.grid_rowconfigure(1, weight=1)
-
-        # 1. TOP HEADER BANNER
-        header_frame = ctk.CTkFrame(self, height=70, corner_radius=0, border_width=1, border_color="#1f232a")
-        header_frame.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=10, pady=(10, 5))
-        header_frame.grid_propagate(False)
-        header_frame.grid_columnconfigure(0, weight=1)
-        header_frame.grid_columnconfigure(1, weight=1)
-        
-        title_label = ctk.CTkLabel(header_frame, text="P L A Y L O O P   V 0", font=ctk.CTkFont(family="Courier", size=26, weight="bold"), text_color="#00f5ff")
-        title_label.grid(row=0, column=0, sticky="w", padx=20, pady=15)
-        
-        # Glowing state indicator
-        state_container = ctk.CTkFrame(header_frame, fg_color="transparent")
-        state_container.grid(row=0, column=1, sticky="e", padx=20)
-        
-        self.status_canvas = ctk.CTkCanvas(state_container, width=15, height=15, bg="#1a1c23", highlightthickness=0)
-        self.status_canvas.pack(side="left", padx=5)
-        self.status_circle = self.status_canvas.create_oval(2, 2, 13, 13, fill="gray", outline="")
-        
-        self.status_label = ctk.CTkLabel(state_container, text="Ready (Idle)", font=ctk.CTkFont(size=14, weight="bold"), text_color="gray")
-        self.status_label.pack(side="left", padx=5)
-
-        # 2. LEFT COLUMN (Macros, Playback Settings, Core Run controls)
-        left_column = ctk.CTkFrame(self, fg_color="transparent")
-        left_column.grid(row=1, column=0, sticky="nsew", padx=(10, 5), pady=5)
-        left_column.grid_columnconfigure(0, weight=1)
-        left_column.grid_rowconfigure(0, weight=1)
-        
-        # Workspace Frame
-        ws_frame = ctk.CTkFrame(left_column, border_width=1, border_color="#1f232a")
-        ws_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 5))
-        ws_frame.grid_columnconfigure(0, weight=1)
-        
-        ws_title = ctk.CTkLabel(ws_frame, text="Macro Configuration & Run Mode", font=ctk.CTkFont(size=16, weight="bold"))
-        ws_title.grid(row=0, column=0, sticky="w", padx=15, pady=8)
-        
-        # Macro A UI Component
-        macro_a_card = ctk.CTkFrame(ws_frame, fg_color="#161920", border_width=1, border_color="#292e39")
-        macro_a_card.grid(row=1, column=0, sticky="ew", padx=15, pady=4)
-        macro_a_card.grid_columnconfigure(0, weight=1)
-        macro_a_card.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(macro_a_card, text="Farm Macro A (Loops continuously)", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(5, 2))
-        self.macro_a_lbl = ctk.CTkLabel(macro_a_card, text="File: macro_A.json (Not found)", font=ctk.CTkFont(size=11), text_color="gray")
-        self.macro_a_lbl.grid(row=1, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 5))
-
-        self.btn_rec_a = ctk.CTkButton(macro_a_card, text="⏺  Record A", fg_color="#3e1a1d", hover_color="#5d2629", border_color="#ff4a5a", border_width=1, command=lambda: self.start_recording("A"))
-        self.btn_rec_a.grid(row=2, column=0, padx=(10, 5), pady=(0, 8), sticky="ew")
-        self.btn_play_a = ctk.CTkButton(macro_a_card, text="▶  Test Play A", fg_color="#1b3d2b", hover_color="#27583e", border_color="#00ff66", border_width=1, command=lambda: self.test_play("A"))
-        self.btn_play_a.grid(row=2, column=1, padx=(5, 10), pady=(0, 8), sticky="ew")
-
-        # Macro B UI Component
-        macro_b_card = ctk.CTkFrame(ws_frame, fg_color="#161920", border_width=1, border_color="#292e39")
-        macro_b_card.grid(row=2, column=0, sticky="ew", padx=15, pady=4)
-        macro_b_card.grid_columnconfigure(0, weight=1)
-        macro_b_card.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(macro_b_card, text="Reconnect Macro B (Runs once to join map)", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(5, 2))
-        self.macro_b_lbl = ctk.CTkLabel(macro_b_card, text="File: macro_B.json (Not found)", font=ctk.CTkFont(size=11), text_color="gray")
-        self.macro_b_lbl.grid(row=1, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 5))
-
-        self.btn_rec_b = ctk.CTkButton(macro_b_card, text="⏺  Record B", fg_color="#3e1a1d", hover_color="#5d2629", border_color="#ff4a5a", border_width=1, command=lambda: self.start_recording("B"))
-        self.btn_rec_b.grid(row=2, column=0, padx=(10, 5), pady=(0, 8), sticky="ew")
-        self.btn_play_b = ctk.CTkButton(macro_b_card, text="▶  Test Play B", fg_color="#1b3d2b", hover_color="#27583e", border_color="#00ff66", border_width=1, command=lambda: self.test_play("B"))
-        self.btn_play_b.grid(row=2, column=1, padx=(5, 10), pady=(0, 8), sticky="ew")
-
-        # Playback Settings Card
-        play_card = ctk.CTkFrame(ws_frame, fg_color="#161920", border_width=1, border_color="#292e39")
-        play_card.grid(row=3, column=0, sticky="ew", padx=15, pady=4)
-        play_card.grid_columnconfigure(0, weight=1)
-        play_card.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(play_card, text="Playback & Run Mode Settings", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(5, 2))
-
-        # Loop Count Settings (editable: type a number or pick Infinite)
-        ctk.CTkLabel(play_card, text="Loop Count (type number or Infinite):", font=ctk.CTkFont(size=11)).grid(row=1, column=0, sticky="w", padx=10)
-        self.combo_loops = ctk.CTkComboBox(play_card, values=["Infinite", "1", "2", "3", "5", "10"], variable=self.loop_count_var, width=120)
-        self.combo_loops.grid(row=1, column=1, padx=10, pady=3, sticky="e")
-
-        # Gear: import/export both macros
-        self.btn_gear = ctk.CTkButton(play_card, text="⚙  Import / Export Macros", fg_color="#1f232a", hover_color="#2b313c", border_color="#3a3f4d", border_width=1, command=self.open_settings_popup)
-        self.btn_gear.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(6, 8))
-
-        # Playback speed multiplier
-        self.lbl_speed_val = ctk.CTkLabel(play_card, text=f"Playback Speed: {self.playback_speed_var.get():.1f}x", font=ctk.CTkFont(size=11))
-        self.lbl_speed_val.grid(row=2, column=0, sticky="w", padx=10)
-        self.slider_speed = ctk.CTkSlider(play_card, from_=0.5, to=2.0, variable=self.playback_speed_var, command=self.on_speed_change, height=15)
-        self.slider_speed.grid(row=2, column=1, padx=10, pady=3, sticky="ew")
-
-        # Delay between loops
-        self.lbl_delay_val = ctk.CTkLabel(play_card, text=f"Delay between Loops: {self.loop_delay_var.get():.1f}s", font=ctk.CTkFont(size=11))
-        self.lbl_delay_val.grid(row=3, column=0, sticky="w", padx=10)
-        self.slider_delay = ctk.CTkSlider(play_card, from_=0.0, to=10.0, variable=self.loop_delay_var, command=self.on_delay_change, height=15)
-        self.slider_delay.grid(row=3, column=1, padx=10, pady=3, sticky="ew")
-
-        # Bot controls Frame
-        controls_frame = ctk.CTkFrame(left_column, border_width=1, border_color="#1f232a")
-        controls_frame.grid(row=1, column=0, sticky="ew", pady=(0, 5))
-        controls_frame.grid_columnconfigure(0, weight=1)
-        controls_frame.grid_columnconfigure(1, weight=1)
-        
-        self.btn_start_bot = ctk.CTkButton(controls_frame, text="▶  START (PLAYLOOP)", fg_color="#0d3a58", hover_color="#18567f", border_color="#00f5ff", border_width=1, height=40, font=ctk.CTkFont(size=13, weight="bold"), command=self.start_bot)
-        self.btn_start_bot.grid(row=0, column=0, padx=10, pady=8, sticky="ew")
-
-        self.btn_stop_bot = ctk.CTkButton(controls_frame, text="⏹  STOP", fg_color="#4f1e22", hover_color="#732b31", border_color="#ff4a5a", border_width=1, height=40, font=ctk.CTkFont(size=13, weight="bold"), command=self.stop_all)
-        self.btn_stop_bot.grid(row=0, column=1, padx=10, pady=8, sticky="ew")
-
-        # 3. RIGHT COLUMN (Scrollable frame for CV target templates and variables settings)
-        # Using CTkScrollableFrame to fix layout cut off/overflow issue!
-        right_column = ctk.CTkScrollableFrame(self, border_width=1, border_color="#1f232a", fg_color="transparent")
-        right_column.grid(row=1, column=1, sticky="nsew", padx=(5, 10), pady=5)
-        right_column.grid_columnconfigure(0, weight=1)
-        
-        settings_title = ctk.CTkLabel(right_column, text="Settings & Template Monitor", font=ctk.CTkFont(size=16, weight="bold"))
-        settings_title.grid(row=0, column=0, sticky="w", padx=10, pady=(5, 10))
-        
-        # Template Diagnostics Progress Bars Panel
-        diag_panel = ctk.CTkFrame(right_column, fg_color="#161920", border_width=1, border_color="#292e39")
-        diag_panel.grid(row=1, column=0, padx=10, pady=5, sticky="ew")
-        diag_panel.grid_columnconfigure(0, weight=1)
-        
-        # Disconnect progress UI
-        ctk.CTkLabel(diag_panel, text="1. Disconnect Screen Match", font=ctk.CTkFont(size=11, weight="bold")).grid(row=0, column=0, sticky="w", padx=10, pady=(5, 0))
-        bar_frame1 = ctk.CTkFrame(diag_panel, fg_color="transparent")
-        bar_frame1.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 5))
-        bar_frame1.grid_columnconfigure(0, weight=1)
-        self.bar_disc = ctk.CTkProgressBar(bar_frame1, height=8, progress_color="#ff3344")
-        self.bar_disc.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.bar_disc.set(0.0)
-        self.lbl_disc_pct = ctk.CTkLabel(bar_frame1, text="0%", font=ctk.CTkFont(size=11), width=35)
-        self.lbl_disc_pct.grid(row=0, column=1, sticky="e")
-        self.btn_crop_disc = self._build_template_controls(diag_panel, 2, "disconnect", "Crop Disconnect Dialog")
-
-        # Lobby progress UI
-        ctk.CTkLabel(diag_panel, text="2. Lobby Loading Screen Match", font=ctk.CTkFont(size=11, weight="bold")).grid(row=3, column=0, sticky="w", padx=10, pady=(5, 0))
-        bar_frame2 = ctk.CTkFrame(diag_panel, fg_color="transparent")
-        bar_frame2.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 5))
-        bar_frame2.grid_columnconfigure(0, weight=1)
-        self.bar_lobby = ctk.CTkProgressBar(bar_frame2, height=8, progress_color="#ff9900")
-        self.bar_lobby.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.bar_lobby.set(0.0)
-        self.lbl_lobby_pct = ctk.CTkLabel(bar_frame2, text="0%", font=ctk.CTkFont(size=11), width=35)
-        self.lbl_lobby_pct.grid(row=0, column=1, sticky="e")
-        self.btn_crop_lobby = self._build_template_controls(diag_panel, 5, "lobby", "Crop Lobby Target")
-
-        # HUD ready progress UI
-        ctk.CTkLabel(diag_panel, text="3. Map HUD Ready Match", font=ctk.CTkFont(size=11, weight="bold")).grid(row=6, column=0, sticky="w", padx=10, pady=(5, 0))
-        bar_frame3 = ctk.CTkFrame(diag_panel, fg_color="transparent")
-        bar_frame3.grid(row=7, column=0, sticky="ew", padx=10, pady=(0, 5))
-        bar_frame3.grid_columnconfigure(0, weight=1)
-        self.bar_hud = ctk.CTkProgressBar(bar_frame3, height=8, progress_color="#00ff66")
-        self.bar_hud.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.bar_hud.set(0.0)
-        self.lbl_hud_pct = ctk.CTkLabel(bar_frame3, text="0%", font=ctk.CTkFont(size=11), width=35)
-        self.lbl_hud_pct.grid(row=0, column=1, sticky="e")
-        self.btn_crop_hud = self._build_template_controls(diag_panel, 8, "hud", "Crop HUD Ready Target")
-
-        # Threshold Slider
-        threshold_lbl = ctk.CTkLabel(right_column, text="Scan Match Threshold (0.5 - 1.0)", font=ctk.CTkFont(size=11, weight="bold"))
-        threshold_lbl.grid(row=2, column=0, sticky="w", padx=10, pady=(10, 0))
-        self.slider_thresh = ctk.CTkSlider(right_column, from_=0.5, to=1.0, variable=self.threshold_var, command=self.on_thresh_change, height=15)
-        self.slider_thresh.grid(row=3, column=0, padx=10, sticky="ew")
-        self.lbl_thresh_val = ctk.CTkLabel(right_column, text=f"Value: {self.threshold_var.get():.2f}", text_color="#00f5ff")
-        self.lbl_thresh_val.grid(row=4, column=0, sticky="e", padx=10)
-
-        # Timeout Slider
-        timeout_lbl = ctk.CTkLabel(right_column, text="Reconnect/Recovery Timeout (Seconds)", font=ctk.CTkFont(size=11, weight="bold"))
-        timeout_lbl.grid(row=5, column=0, sticky="w", padx=10, pady=(10, 0))
-        self.slider_timeout = ctk.CTkSlider(right_column, from_=30, to=600, variable=self.timeout_var, command=self.on_timeout_change, height=15)
-        self.slider_timeout.grid(row=6, column=0, padx=10, sticky="ew")
-        self.lbl_timeout_val = ctk.CTkLabel(right_column, text=f"Value: {self.timeout_var.get()}s", text_color="#00f5ff")
-        self.lbl_timeout_val.grid(row=7, column=0, sticky="e", padx=10)
-
-        # Ping interval delay
-        ping_lbl = ctk.CTkLabel(right_column, text="Ping Check Delay (Seconds)", font=ctk.CTkFont(size=11, weight="bold"))
-        ping_lbl.grid(row=8, column=0, sticky="w", padx=10, pady=(10, 0))
-        self.slider_ping = ctk.CTkSlider(right_column, from_=2, to=30, variable=self.ping_delay_var, command=self.on_ping_change, height=15)
-        self.slider_ping.grid(row=9, column=0, padx=10, sticky="ew")
-        self.lbl_ping_val = ctk.CTkLabel(right_column, text=f"Value: {self.ping_delay_var.get()}s", text_color="#00f5ff")
-        self.lbl_ping_val.grid(row=10, column=0, sticky="e", padx=10)
-
-        # Roblox path config
-        roblox_lbl = ctk.CTkLabel(right_column, text="Custom Roblox Path (Optional)", font=ctk.CTkFont(size=11, weight="bold"))
-        roblox_lbl.grid(row=11, column=0, sticky="w", padx=10, pady=(10, 0))
-        path_frame = ctk.CTkFrame(right_column, fg_color="transparent")
-        path_frame.grid(row=12, column=0, sticky="ew", padx=10, pady=2)
-        path_frame.grid_columnconfigure(0, weight=1)
-        
-        self.entry_roblox_path = ctk.CTkEntry(path_frame, placeholder_text="Use default Windows protocol URI")
-        self.entry_roblox_path.grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        btn_browse = ctk.CTkButton(path_frame, text="Browse", width=60, command=self.browse_roblox_path)
-        btn_browse.grid(row=0, column=1)
-
-        # Diagnostic buttons
-        diag_lbl = ctk.CTkLabel(right_column, text="Manual Diagnostics Tests", font=ctk.CTkFont(size=11, weight="bold"))
-        diag_lbl.grid(row=13, column=0, sticky="w", padx=10, pady=(10, 0))
-        
-        diag_frame = ctk.CTkFrame(right_column, fg_color="transparent")
-        diag_frame.grid(row=14, column=0, sticky="ew", padx=10, pady=5)
-        diag_frame.grid_columnconfigure(0, weight=1)
-        diag_frame.grid_columnconfigure(1, weight=1)
-        
-        self.btn_test_ping = ctk.CTkButton(diag_frame, text="Check Ping", fg_color="#1f232a", hover_color="#2b313c", command=self.run_diag_ping)
-        self.btn_test_ping.grid(row=0, column=0, padx=2, sticky="ew")
-        
-        self.btn_test_match = ctk.CTkButton(diag_frame, text="Force Scan", fg_color="#1f232a", hover_color="#2b313c", command=self.run_diag_scan)
-        self.btn_test_match.grid(row=0, column=1, padx=2, sticky="ew")
-
-        # Hotkey configuration
-        hk_lbl = ctk.CTkLabel(right_column, text="Hotkeys (click to rebind)", font=ctk.CTkFont(size=11, weight="bold"))
-        hk_lbl.grid(row=15, column=0, sticky="w", padx=10, pady=(10, 0))
-        hk_panel = ctk.CTkFrame(right_column, fg_color="#161920", border_width=1, border_color="#292e39")
-        hk_panel.grid(row=16, column=0, padx=10, pady=5, sticky="ew")
-        hk_panel.grid_columnconfigure(0, weight=1)
-        hk_panel.grid_columnconfigure(1, weight=0)
-
-        self.hotkey_btns = {}
-        hk_titles = {
-            "stop": "Stop (abort all)", "start_bot": "Start PlayLoop",
-            "test_a": "Test Play A", "test_b": "Test Play B",
-            "record_a": "Record A", "record_b": "Record B",
-        }
-        for i, action in enumerate(self.hotkey_actions):
-            ctk.CTkLabel(hk_panel, text=hk_titles[action], font=ctk.CTkFont(size=11)).grid(row=i, column=0, sticky="w", padx=10, pady=3)
-            btn = ctk.CTkButton(hk_panel, text=self._pretty_key(self.hotkeys[action]), width=90, height=24, font=ctk.CTkFont(size=11), fg_color="#1f232a", hover_color="#2b313c", command=lambda a=action: self.rebind_hotkey(a))
-            btn.grid(row=i, column=1, sticky="e", padx=10, pady=3)
-            self.hotkey_btns[action] = btn
-
-        # 4. BOTTOM LOG TEXTBOX (Console feedback)
-        console_frame = ctk.CTkFrame(self, border_width=1, border_color="#1f232a")
-        console_frame.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=10, pady=(5, 10))
-        console_frame.grid_columnconfigure(0, weight=1)
-        console_frame.grid_rowconfigure(1, weight=1)
-        
-        console_header = ctk.CTkFrame(console_frame, height=30, fg_color="transparent")
-        console_header.grid(row=0, column=0, sticky="ew", padx=10, pady=2)
-        console_lbl = ctk.CTkLabel(console_header, text="Live Console Output Log Feed", font=ctk.CTkFont(family="Courier", size=12, weight="bold"))
-        console_lbl.pack(side="left")
-        btn_clear = ctk.CTkButton(console_header, text="Clear", width=50, height=20, fg_color="#1f232a", hover_color="#2b313c", command=self.clear_logs)
-        btn_clear.pack(side="right")
-        
-        self.console_box = ctk.CTkTextbox(console_frame, height=130, font=ctk.CTkFont(family="Courier", size=11), text_color="#00f5ff", state="disabled")
-        self.console_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
-
     def update_status_display(self, text, color):
         """Updates status text thread-safely."""
         self.after(1, lambda: self._update_status_gui(text, color))
 
     def _update_status_gui(self, text, color):
         self.status_label.configure(text=text, text_color=color)
-        self.status_canvas.itemconfig(self.status_circle, fill=color)
+        self.status_dot.configure(text_color=color)
+        self.compact_dot.configure(text_color=color)  # visible in compact view
+
+    # ---- navigation ----
+    def show_page(self, name):
+        """Maps only the selected page. Keeping all four mapped meant every
+        expand had to repaint ~270 CustomTkinter canvases instead of ~90.
+
+        The swap is fronted by a loader overlay so the new page is never seen
+        painting in. Deferred by one tick: the overlay has to reach the screen
+        before the swap blocks the event loop.
+        """
+        self.current_page = name
+        self.page_label.configure(text=name)
+        if not self._ui_live:      # during __init__ there is nothing on screen to cover
+            self._swap_page(name)
+            return
+        ui.show_page_loader(self)
+        self.update_idletasks()
+        self.after(1, lambda: self._swap_page(name))
+
+    def _swap_page(self, name):
+        for page_name, page in self.pages.items():
+            page.grid() if page_name == name else page.grid_remove()
+        if self._ui_live:
+            self.update_idletasks()
+            # ponytail: fixed hold, not a paint-done callback — Tk gives no
+            # reliable "finished drawing" signal. Raise it if a page ever grows
+            # heavy enough to still be painting when the overlay lifts.
+            self.after(PAGE_LOADER_HOLD_MS, lambda: ui.hide_page_loader(self))
+
+    def open_page_menu(self):
+        ui.popup_page_menu(self)
+
+    def open_loop_settings(self):
+        ui.open_loop_settings(self)
+
+    def show_console(self):
+        """Console is a separate window — the ... menu opens it."""
+        self.console_win.deiconify()
+        # Size comes from the window itself, so a resize the user made survives
+        # being repositioned on the next open.
+        ui.place_beside(self.console_win, self)
+        self.console_win.lift()
+        self.console_win.focus_force()
+
+    def _fit_window(self):
+        """Pin the shell to its natural size and remember it.
+
+        There is no scrolling by design, so the window must never be smaller than
+        its content or rows get clipped and read as overlapping. The shell is
+        place()d at this fixed size and stays laid out forever.
+        """
+        self.update_idletasks()
+        w = max(560, self.shell.winfo_reqwidth())
+        h = self.shell.winfo_reqheight()
+        self._full_size = (w, h)
+        self._full_geometry = "%dx%d" % (w, h)
+        # Placed once, at exactly the size the content needs, and never moved or
+        # resized again. Any re-place triggers a full relayout of every widget,
+        # which is the stutter we are eliminating — so the expanded window is a
+        # fixed size too (it already fits the content exactly).
+        self.shell.place(x=0, y=0, width=w, height=h)
+
+    def _mark_ui_live(self):
+        """Called from the event loop once the window is up and CustomTkinter has
+        finished its own startup fiddling — only then is withdraw() safe."""
+        self._ui_live = True
+
+    def _repaint_hidden(self, apply_changes):
+        """Applies a resize while the window is transparent, lets it repaint, then
+        reveals it — so the content appears complete instead of loading in.
+
+        Growing the window exposes area Windows kept no pixels for, so Tk repaints
+        widget by widget and the user watches it fill in. Alpha (not withdraw) is
+        the right tool: a withdrawn window is unmapped and gets no expose events,
+        so it would not repaint while hidden at all — we would pay the hide/show
+        cost and still see the progressive paint afterwards.
+
+        Skipped before the event loop runs: touching window state during __init__
+        collides with CustomTkinter's delayed titlebar routine.
+        """
+        if not self._ui_live:
+            apply_changes()
+            return
+        self.attributes("-alpha", 0.0)
+        try:
+            apply_changes()
+            self.update_idletasks()
+            self.update()          # let the repaint finish while invisible
+        finally:
+            self.attributes("-alpha", 1.0)
+
+    def enter_compact(self):
+        if self.compact_mode:
+            return
+
+        def apply():
+            self.compact_mode = True
+            self.compact_bar.place(x=0, y=0, relwidth=1, relheight=1)
+            self.update_idletasks()
+            # Hug the strip's natural size — the controls are fixed width, so the
+            # window should be exactly as wide as they need and no wider.
+            self.geometry(f"{self.compact_bar.winfo_reqwidth()}x"
+                          f"{self.compact_bar.winfo_reqheight()}")
+            self.attributes("-topmost", True)
+
+        self._repaint_hidden(apply)
+
+    def exit_compact(self):
+        if not self.compact_mode:
+            return
+
+        def apply():
+            self.compact_mode = False
+            self.compact_bar.place_forget()
+            self.attributes("-topmost", False)
+            self.geometry(self._full_geometry)
+
+        self._repaint_hidden(apply)
+
+    def toggle_compact(self):
+        """TinyTask-style strip <-> full window. Compact is the startup view."""
+        self.exit_compact() if self.compact_mode else self.enter_compact()
 
     def update_live_score(self, target_key, score, is_matched):
         self.live_scores[target_key] = score
         self.live_matches[target_key] = is_matched
 
     def poll_gui_diagnostics(self):
-        """GUI Loop: refreshes progress bars ONLY when values changed. Redundant
-        reconfigure() calls force canvas redraws that tear against scrolling."""
-        bars = (
-            ("disconnect", self.bar_disc, self.lbl_disc_pct, "#ff3344", "#7f2229"),
-            ("lobby", self.bar_lobby, self.lbl_lobby_pct, "#ff9900", "#7f4c00"),
-            ("hud", self.bar_hud, self.lbl_hud_pct, "#00ff66", "#007f33"),
-        )
+        """GUI Loop: refreshes progress bars ONLY when values changed — redundant
+        reconfigure() calls are wasted redraws."""
         try:
-            for key, bar, lbl, on_color, off_color in bars:
+            for key, _title, _crop, color in ui.TEMPLATE_SPECS:
                 val = self.live_scores[key]
                 matched = self.live_matches[key]
                 pct = int(val * 100)
-                prev = self._bar_state.get(key)
-                if prev == (pct, matched):
+                if self._bar_state.get(key) == (pct, matched):
                     continue  # nothing changed — skip the redraw
                 self._bar_state[key] = (pct, matched)
-                bar.set(val)
-                lbl.configure(text=f"{pct}%")
-                bar.configure(progress_color=on_color if matched else off_color)
+                self.bars[key].set(val)
+                self.bar_pcts[key].configure(
+                    text=f"{pct}%",
+                    text_color=color if matched else T.COLORS["muted"],
+                )
         except Exception:
             pass
         self.after(250, self.poll_gui_diagnostics)
 
     def update_macro_labels(self):
         """Checks files on disk and formats UI labels dynamically."""
-        path_a = self.macro_a_path
-        filename_a = os.path.basename(path_a)
-        if os.path.exists(path_a):
-            self.macro_a_lbl.configure(text=f"File: {filename_a} (Exists, Size: {os.path.getsize(path_a)} bytes)", text_color="#00ff66")
-        else:
-            self.macro_a_lbl.configure(text=f"File: {filename_a} (Not found)", text_color="gray")
-
-        path_b = self.macro_b_path
-        filename_b = os.path.basename(path_b)
-        if os.path.exists(path_b):
-            self.macro_b_lbl.configure(text=f"File: {filename_b} (Exists, Size: {os.path.getsize(path_b)} bytes)", text_color="#00ff66")
-        else:
-            self.macro_b_lbl.configure(text=f"File: {filename_b} (Not found)", text_color="gray")
-
-        for key, btn in [("disconnect", self.btn_crop_disc), ("lobby", self.btn_crop_lobby), ("hud", self.btn_crop_hud)]:
-            path = self.detector.get_template_path(key)
-            if path and os.path.exists(path):
-                btn.configure(text_color="#00ff66", border_color="#00ff66")
+        for tag, lbl in (("A", self.macro_a_lbl), ("B", self.macro_b_lbl)):
+            path = self.macro_paths[tag]
+            if not path:
+                lbl.configure(text="not set — record or import", text_color=T.COLORS["muted"])
+            elif not os.path.exists(path):
+                lbl.configure(text=f"{os.path.basename(path)} · file missing",
+                              text_color=T.COLORS["danger"])
+            elif self.macro_unsaved[tag]:
+                lbl.configure(text=f"unsaved recording · {os.path.getsize(path)} bytes — Save to keep",
+                              text_color=T.COLORS["warn"])
             else:
-                btn.configure(text_color="gray", border_color="gray")
+                lbl.configure(text=f"{os.path.basename(path)} · {os.path.getsize(path)} bytes",
+                              text_color=T.COLORS["success"])
+
+        for key, btn in self.crop_btns.items():
+            path = self.detector.get_template_path(key)
+            ready = bool(path and os.path.exists(path))
+            btn.configure(
+                text_color=T.COLORS["text"] if ready else T.COLORS["muted"],
+                border_color=T.COLORS["success"] if ready else T.COLORS["border"],
+            )
 
     def get_macro_path(self, tag):
-        return self.macro_a_path if tag == "A" else self.macro_b_path
+        """Path for a macro slot, or None when the slot is empty."""
+        return self.macro_paths.get(tag)
 
-    def get_roblox_path(self):
-        val = self.entry_roblox_path.get().strip()
-        return val if val else None
+    def has_macro(self, tag):
+        path = self.macro_paths.get(tag)
+        return bool(path) and os.path.exists(path)
+
+    def _set_macro(self, tag, path, unsaved=False):
+        self.macro_paths[tag] = path
+        self.macro_unsaved[tag] = unsaved
+        if not unsaved:
+            self._save_config()      # only real, user-chosen files are remembered
+        self.update_macro_labels()
+
+    def _warn(self, title, message):
+        """Blocking problems must be visible even in compact mode, where the
+        console window is hidden."""
+        print(f"[System] {message}")
+        messagebox.showwarning(title, message, parent=self)
+
+    def reset_settings(self):
+        """Restores every tunable value (and the hotkeys) to DEFAULT_SETTINGS.
+        Leaves macros and cropped templates alone — those are data, not settings."""
+        if self._busy():
+            self._warn("Busy", "Stop the current activity before resetting settings.")
+            return
+        if not messagebox.askyesno(
+                "Reset settings",
+                "Reset thresholds, timings, playback options and hotkeys to their "
+                "defaults?\n\nMacros and cropped templates are not affected.",
+                parent=self):
+            return
+
+        self.threshold_var.set(DEFAULT_SETTINGS["threshold"])
+        self.timeout_var.set(DEFAULT_SETTINGS["timeout"])
+        self.ping_delay_var.set(DEFAULT_SETTINGS["ping_delay"])
+        self.playback_speed_var.set(DEFAULT_SETTINGS["playback_speed"])
+        self.infinite_var.set(DEFAULT_SETTINGS["infinite"])
+        self.loop_count_var.set(DEFAULT_SETTINGS["loop_count"])
+        self.loop_delay_var.set(DEFAULT_SETTINGS["loop_delay"])
+        self.on_infinite_toggle()
+
+        # Sliders do not fire their command when set programmatically, so push the
+        # labels (and the detector thresholds) by hand.
+        self.on_thresh_change(self.threshold_var.get())
+        self.on_timeout_change(self.timeout_var.get())
+        self.on_ping_change(self.ping_delay_var.get())
+        self.on_speed_change(self.playback_speed_var.get())
+        self.on_delay_change(self.loop_delay_var.get())
+
+        self.reset_hotkeys(confirm=False)
+        self._save_config()
+        print("[System] Settings and hotkeys reset to defaults.")
 
     # Slide / combo listeners
     def on_thresh_change(self, value):
-        self.lbl_thresh_val.configure(text=f"Value: {value:.2f}")
+        self.lbl_thresh_val.configure(text=f"{value:.2f}")
         for key in self.detector.thresholds:
             self.detector.thresholds[key] = value
 
     def on_timeout_change(self, value):
-        self.lbl_timeout_val.configure(text=f"Value: {int(value)}s")
+        self.lbl_timeout_val.configure(text=f"Recovery timeout: {int(value)}s")
 
     def on_ping_change(self, value):
-        self.lbl_ping_val.configure(text=f"Value: {int(value)}s")
+        self.lbl_ping_val.configure(text=f"Ping check delay: {int(value)}s")
 
     def on_speed_change(self, value):
-        self.lbl_speed_val.configure(text=f"Playback Speed: {value:.1f}x")
+        self.lbl_speed_val.configure(text=f"Playback speed: {value:.1f}x")
 
     def on_delay_change(self, value):
-        self.lbl_delay_val.configure(text=f"Delay between Loops: {value:.1f}s")
-
-    def browse_roblox_path(self):
-        path = filedialog.askopenfilename(
-            title="Select Roblox Player Executable", 
-            filetypes=[("Executable Files", "*.exe")]
-        )
-        if path:
-            self.entry_roblox_path.delete(0, "end")
-            self.entry_roblox_path.insert(0, path)
+        self.lbl_delay_val.configure(text=f"Delay between loops: {value:.1f}s")
 
     def import_macro(self, tag):
+        """Points slot `tag` at an existing file, wherever it lives. Nothing is
+        copied, and the path is remembered for next launch."""
         path = filedialog.askopenfilename(
-            title=f"Import Macro {tag} JSON", 
+            title=f"Select Macro {tag} JSON",
             filetypes=[("JSON files", "*.json")]
         )
         if path:
-            if tag == "A":
-                self.macro_a_path = path
-            else:
-                self.macro_b_path = path
-            print(f"[System] Imported Macro {tag} from: {path}")
-            self.update_macro_labels()
+            self._set_macro(tag, os.path.abspath(path))
+            print(f"[System] Macro {tag} set to: {path}")
 
     def export_macro(self, tag):
+        """Saves the slot to a file the user picks, then adopts it as the slot's
+        remembered path — so saving an unsaved recording also makes it stick."""
         source_path = self.get_macro_path(tag)
-        if not os.path.exists(source_path):
-            print(f"[System] Error: No recorded Macro {tag} file exists to export.")
+        if not source_path or not os.path.exists(source_path):
+            self._warn("Nothing to save", f"Macro {tag} is empty. Record or import one first.")
             return
-            
+
         dest_path = filedialog.asksaveasfilename(
-            title=f"Export Macro {tag} As",
+            title=f"Save Macro {tag} As",
             defaultextension=".json",
+            initialfile=f"macro_{tag}.json",
             filetypes=[("JSON files", "*.json")]
         )
         if dest_path:
             try:
-                import shutil
-                shutil.copy(source_path, dest_path)
-                print(f"[System] Successfully exported Macro {tag} to: {dest_path}")
+                if os.path.abspath(dest_path) != os.path.abspath(source_path):
+                    shutil.copy(source_path, dest_path)
+                self._set_macro(tag, os.path.abspath(dest_path))
+                print(f"[System] Saved Macro {tag} to: {dest_path}")
             except Exception as e:
-                print(f"[System] Failed to export macro: {e}")
+                self._warn("Save failed", f"Could not save Macro {tag}: {e}")
 
     # Macros execution triggers
     def start_recording(self, tag):
@@ -1022,7 +806,7 @@ class App(ctk.CTk):
         self.iconify()
         
         # Create and launch the topmost floating recorder HUD
-        self.floating_status = FloatingRecorderStatus(self, tag, self.recorder)
+        self.floating_status = ui.FloatingRecorderStatus(self, tag, self.recorder)
         
         def run_rec_delay():
             time.sleep(2.0)
@@ -1032,16 +816,18 @@ class App(ctk.CTk):
             while self.recorder.is_recording:
                 time.sleep(0.1)
                 
-            save_path = self.get_macro_path(tag)
-            
+            # A fresh recording goes to a temp file: playable immediately, but not
+            # remembered across launches unless the user saves it somewhere.
+            save_path = os.path.join(tempfile.gettempdir(), f"playloop_unsaved_{tag}.json")
+
             # Stop recorder to terminate mouse/keyboard listeners if not already stopped
             self.recorder.stop()
             events = list(self.recorder.events)
             while events and events[-1]["type"] in ("press", "release") and events[-1].get("key") == "Key.esc":
                 events.pop()
-                
+
             self.recorder.events = events
-            self.recorder.save(save_path)
+            saved = self.recorder.save(save_path)
 
             # Restore UI on the main thread (tkinter is not thread-safe)
             def restore_ui():
@@ -1051,9 +837,12 @@ class App(ctk.CTk):
                 self.deiconify()
                 self.focus_force()
                 self._set_ui_state("NORMAL")
+                if saved:
+                    self._set_macro(tag, save_path, unsaved=True)
                 self.update_macro_labels()
-                self.update_status_display("Ready (Idle)", "gray")
-                print(f"[System] Main window restored. Recording for Macro {tag} saved.")
+                self.update_status_display("Ready (Idle)", T.STATUS["idle"])
+                print(f"[System] Recorded Macro {tag} ({len(events)} events). "
+                      f"Use Save to keep it — unsaved recordings are forgotten on exit.")
 
             self.after(0, restore_ui)
             
@@ -1061,17 +850,37 @@ class App(ctk.CTk):
         t.daemon = True
         t.start()
 
+    INFINITE_LOOPS = 999999
+
     def _get_loop_limit(self):
-        """Parses the loop count field: a positive integer, or Infinite."""
-        val = self.loop_count_var.get().strip().lower()
-        if val in ("", "infinite", "inf", "∞"):
-            return 999999
+        """Infinite checkbox wins; otherwise the loop count field."""
+        if self.infinite_var.get():
+            return self.INFINITE_LOOPS
+        val = self.loop_count_var.get().strip()
         try:
             n = int(val)
-            return n if n > 0 else 999999
+            if n > 0:
+                return n
+            print(f"[Player] Loop count must be 1 or more (got '{val}'), using 1.")
         except ValueError:
-            print(f"[Player] Invalid loop count '{val}', defaulting to Infinite.")
-            return 999999
+            print(f"[Player] Invalid loop count '{val}', using 1.")
+        return 1
+
+    def on_infinite_toggle(self):
+        """Greys out the loop count field(s) while Infinite is ticked.
+
+        The dropdown arrow needs its own colour: CustomTkinter dims the text on
+        disable but leaves the arrow at full accent, so a dead field still shows
+        a bright blue button that reads as clickable — and next to the ticked
+        Infinite box it was two blue blocks running together.
+        """
+        off = self.infinite_var.get()
+        state = "disabled" if off else "normal"
+        arrow = T.COLORS["border"] if off else T.COLORS["accent"]
+        arrow_hover = T.COLORS["border"] if off else T.COLORS["accent_hover"]
+        self.loop_count_widgets = [w for w in self.loop_count_widgets if w.winfo_exists()]
+        for widget in self.loop_count_widgets:
+            widget.configure(state=state, button_color=arrow, button_hover_color=arrow_hover)
 
     def _busy(self):
         return self.player.is_playing or self.bot.is_running or self.recorder.is_recording
@@ -1082,14 +891,21 @@ class App(ctk.CTk):
             print("[Player] Busy — stop the current activity before test playing.")
             return
         path = self.get_macro_path(tag)
+        if not path:
+            self._warn(f"Macro {tag} is empty",
+                       f"Cannot play: Macro {tag} is not set.\n\n"
+                       f"Record {tag}, or use Import to pick an existing .json file.")
+            return
         if not os.path.exists(path):
-            print(f"[Player] Error: Macro {tag} file missing at {path}")
+            self._warn(f"Macro {tag} file missing",
+                       f"Cannot play: the file for Macro {tag} no longer exists.\n\n{path}")
+            self._set_macro(tag, None)
             return
 
         print(f"[System] Test playing Macro {tag}. Focus Roblox immediately. Press Stop hotkey to abort.")
         self.stop_event.clear()
         self._set_ui_state("DISABLED")
-        self.update_status_display(f"PLAYING MACRO {tag}", "#00ff66")
+        self.update_status_display(f"Playing Macro {tag}", T.STATUS["farm"])
 
         def run_playback():
             speed = self.playback_speed_var.get()
@@ -1108,7 +924,7 @@ class App(ctk.CTk):
                     while time.perf_counter() < end and not self.stop_event.is_set():
                         time.sleep(0.1)
 
-            self.update_status_display("Ready (Idle)", "gray")
+            self.update_status_display("Ready (Idle)", T.STATUS["idle"])
             self.after(0, lambda: self._set_ui_state("NORMAL"))
 
         t = threading.Thread(target=run_playback, daemon=True)
@@ -1134,8 +950,8 @@ class App(ctk.CTk):
             return
         win = ctk.CTkToplevel(self)
         win.title("Import / Export Macros")
-        win.geometry("300x230")
         win.attributes("-topmost", True)
+        ui.place_beside(win, self, 300, 230)
         self.settings_win = win
 
         for tag in ("A", "B"):
@@ -1166,8 +982,10 @@ class App(ctk.CTk):
 
     def _set_ui_state(self, state):
         mode = "normal" if state == "NORMAL" else "disabled"
-        for b in (self.btn_rec_a, self.btn_rec_b, self.btn_play_a, self.btn_play_b, self.btn_gear,
-                  self.btn_start_bot, self.btn_crop_disc, self.btn_crop_lobby, self.btn_crop_hud):
+        buttons = [self.btn_rec_a, self.btn_rec_b, self.btn_play_a, self.btn_play_b,
+                   self.btn_gear, self.btn_start_bot, self.compact_play]
+        buttons.extend(self.crop_btns.values())
+        for b in buttons:
             b.configure(state=mode)
 
     # Diagnostic utilities
@@ -1232,7 +1050,7 @@ class App(ctk.CTk):
             restore()
 
         try:
-            SnippingTool(self, target_key, on_done)
+            ui.SnippingTool(self, target_key, on_done)
         except Exception as e:
             print(f"[Snipper] Failed to open snipping tool: {e}")
             restore()
@@ -1246,6 +1064,15 @@ class App(ctk.CTk):
             for action in self.hotkey_actions:
                 if action in saved and isinstance(saved[action], str):
                     self.hotkeys[action] = saved[action]
+
+            # Remembered macro files. A path that has since been moved or deleted
+            # leaves the slot empty rather than pointing at nothing.
+            for tag, path in (data.get("macros") or {}).items():
+                if tag in self.macro_paths and isinstance(path, str):
+                    if os.path.exists(path):
+                        self.macro_paths[tag] = path
+                    else:
+                        print(f"[Config] Macro {tag} file no longer exists, slot cleared: {path}")
         except FileNotFoundError:
             pass
         except Exception as e:
@@ -1253,8 +1080,10 @@ class App(ctk.CTk):
 
     def _save_config(self):
         try:
+            macros = {tag: path for tag, path in self.macro_paths.items()
+                      if path and not self.macro_unsaved[tag]}
             with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump({"hotkeys": self.hotkeys}, f, indent=2)
+                json.dump({"hotkeys": self.hotkeys, "macros": macros}, f, indent=2)
         except Exception as e:
             print(f"[Config] Failed to save config: {e}")
 
@@ -1271,7 +1100,7 @@ class App(ctk.CTk):
 
     @staticmethod
     def _pretty_key(serialized):
-        return serialized.replace("Key.", "").upper() if serialized else "(none)"
+        return serialized.replace("Key.", "").upper() if serialized else "-"
 
     def rebind_hotkey(self, action):
         """Opens a modal that captures the next keypress and binds it."""
@@ -1280,8 +1109,8 @@ class App(ctk.CTk):
         self.rebinding = True  # suppress normal hotkey dispatch while capturing
         win = ctk.CTkToplevel(self)
         win.title("Rebind Hotkey")
-        win.geometry("260x110")
         win.attributes("-topmost", True)
+        ui.place_beside(win, self, 260, 110)
         ctk.CTkLabel(win, text=f"Press a key for:\n{action}", font=ctk.CTkFont(size=13, weight="bold")).pack(pady=15)
         ctk.CTkLabel(win, text="(Esc closes without changing)", text_color="gray", font=ctk.CTkFont(size=10)).pack()
 
@@ -1315,6 +1144,28 @@ class App(ctk.CTk):
         self._save_config()
         print(f"[Hotkey] {action} rebound to '{self._pretty_key(serialized)}'.")
 
+    def clear_hotkey(self, action):
+        """Unbinds an action — not every one needs a key. The empty string can
+        never equal a serialized key, so dispatch skips it with no special case."""
+        if not self.hotkeys[action]:
+            return
+        self.hotkeys[action] = ""
+        self.hotkey_btns[action].configure(text=self._pretty_key(""))
+        self._save_config()
+        print(f"[Hotkey] {action} cleared.")
+
+    def reset_hotkeys(self, confirm=True):
+        """Restores the default bindings. confirm=False when the settings-wide
+        reset has already asked."""
+        if confirm and not messagebox.askyesno(
+                "Reset hotkeys", "Restore the default key bindings?", parent=self):
+            return
+        self.hotkeys = dict(DEFAULT_HOTKEYS)
+        for action, btn in self.hotkey_btns.items():
+            btn.configure(text=self._pretty_key(self.hotkeys[action]))
+        self._save_config()
+        print("[Hotkey] Bindings reset to defaults.")
+
     # Global hotkey dispatch (runs on the pynput listener thread)
     def _on_global_key(self, key):
         # Exception-safe: a raise here would silently kill the listener.
@@ -1322,7 +1173,8 @@ class App(ctk.CTk):
             if self.rebinding:
                 return
             pressed = self._serialize_key(key)
-            action = next((a for a, k in self.hotkeys.items() if k == pressed), None)
+            # `k and` — a cleared action holds "", which must never match
+            action = next((a for a, k in self.hotkeys.items() if k and k == pressed), None)
             if action is None:
                 return
 
@@ -1346,10 +1198,17 @@ class App(ctk.CTk):
 
     # Bot runners
     def start_bot(self):
-        if not os.path.exists(self.macro_a_path):
-            print(f"[Bot] Error: Farm Macro file '{self.macro_a_path}' is missing! Cannot start.")
+        if not self.has_macro("A"):
+            reason = ("Macro A is not set." if not self.get_macro_path("A")
+                      else f"The file for Macro A no longer exists:\n{self.get_macro_path('A')}")
+            self._warn("Cannot start PlayLoop",
+                       f"{reason}\n\nPlayLoop farms with Macro A, so it is required.\n"
+                       f"Record A, or use Import to pick an existing .json file.")
             return
-            
+        if not self.has_macro("B"):
+            print("[Bot] Note: Macro B is not set — after a reconnect the bot will "
+                  "skip the rejoin macro and just wait for the map.")
+
         print("[Bot] Starting PlayLoop auto farm bot...")
         self._set_ui_state("DISABLED")
 
@@ -1360,7 +1219,7 @@ class App(ctk.CTk):
         print("[Bot] PlayLoop bot has been deactivated.")
 
         self._set_ui_state("NORMAL")
-        self.update_status_display("Ready (Idle)", "gray")
+        self.update_status_display("Ready (Idle)", T.STATUS["idle"])
 
     def clear_logs(self):
         self.console_box.configure(state="normal")
@@ -1370,6 +1229,9 @@ class App(ctk.CTk):
     def destroy(self):
         self.diag_worker.stop()
         self.bot.stop()
+        # stdout is redirected into the console textbox; restore it before the
+        # widget goes away or teardown prints crash.
+        sys.stdout = getattr(self.sys_stdout_redirector, "original_stdout", sys.stdout)
         try:
             self.detector.close()
         except Exception:

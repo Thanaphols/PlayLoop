@@ -8,3 +8,6 @@ venv/
 # Local runtime state
 config.json
 asd.json
+
+# UI review screenshots (uishot.py)
+.uishots/
