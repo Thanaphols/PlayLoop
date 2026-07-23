@@ -22,28 +22,41 @@ ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 class ThreadSafeConsoleRedirector:
-    """Redirects stdout to a tkinter textbox widget thread-safely."""
+    """Redirects stdout to a tkinter textbox. Writes are buffered and flushed on
+    a timer instead of scheduling one tk callback per print — a burst of logs
+    used to flood the event loop and make the whole UI stutter."""
+    FLUSH_MS = 120
+
     def __init__(self, app, textbox):
         self.app = app
         self.textbox = textbox
         self.original_stdout = sys.stdout
+        self.buffer = []
+        self.lock = threading.Lock()
+        self.app.after(self.FLUSH_MS, self._drain)
 
     def write(self, text):
         self.original_stdout.write(text)
-        try:
-            self.app.after(1, lambda: self._write_to_widget(text))
-        except Exception:
-            pass
+        with self.lock:
+            self.buffer.append(text)
 
-    def _write_to_widget(self, text):
+    def _drain(self):
+        with self.lock:
+            chunk = "".join(self.buffer)
+            self.buffer.clear()
+        if chunk:
+            try:
+                self.textbox.configure(state="normal")
+                self.textbox.insert("end", chunk)
+                lines = int(self.textbox.index('end-1c').split('.')[0])
+                if lines > 2000:
+                    self.textbox.delete('1.0', '500.0')
+                self.textbox.see("end")
+                self.textbox.configure(state="disabled")
+            except Exception:
+                pass
         try:
-            self.textbox.configure(state="normal")
-            self.textbox.insert("end", text)
-            lines = int(self.textbox.index('end-1c').split('.')[0])
-            if lines > 2000:
-                self.textbox.delete('1.0', '100.0')
-            self.textbox.see("end")
-            self.textbox.configure(state="disabled")
+            self.app.after(self.FLUSH_MS, self._drain)
         except Exception:
             pass
 
@@ -252,8 +265,13 @@ class BotController:
             time.sleep(0.1)
         return self._stopping()
 
-    def _detect(self, key):
-        found, conf, loc, w, h = self.app.detector.detect(key)
+    def _detect(self, key, screen=None):
+        """Matches one template. Pass a frame from capture_gray() to check
+        several templates against the same grab instead of re-capturing."""
+        if screen is None:
+            found, conf, loc, w, h = self.app.detector.detect(key)
+        else:
+            found, conf, loc, w, h = self.app.detector.match(key, screen)
         self.app.update_live_score(key, conf, found)
         return found, conf, loc, w, h
 
@@ -338,12 +356,13 @@ class BotController:
                         self.state = "PING_CHECK"
                         continue
 
-                    if self._detect("disconnect")[0]:
+                    frame = self.app.detector.capture_gray()
+                    if self._detect("disconnect", frame)[0]:
                         print("[Bot] Disconnect window reappeared during lobby loading! Returning to Ping Check.")
                         self.state = "PING_CHECK"
                         continue
 
-                    is_detected, confidence, loc, w, h = self._detect("lobby")
+                    is_detected, confidence, loc, w, h = self._detect("lobby", frame)
                     if is_detected:
                         print(f"[Bot] Lobby loaded! (confidence {confidence:.2f}) Moving to Reconnect (B).")
                         self.state = "RECONNECT"
@@ -405,12 +424,13 @@ class BotController:
                         self.state = "PING_CHECK"
                         continue
 
-                    if self._detect("disconnect")[0]:
+                    frame = self.app.detector.capture_gray()
+                    if self._detect("disconnect", frame)[0]:
                         print("[Bot] Disconnect window detected while waiting for map! Returning to Ping Check.")
                         self.state = "PING_CHECK"
                         continue
 
-                    is_detected, confidence, loc, w, h = self._detect("hud")
+                    is_detected, confidence, loc, w, h = self._detect("hud", frame)
                     if is_detected:
                         print(f"[Bot] Map loaded & HUD ready! (confidence {confidence:.2f}) Returning to Farm Mode.")
                         self.state = "FARM"
@@ -456,23 +476,25 @@ class DiagnosticsWorker:
 
     def _run_diagnostics(self):
         while self.is_running:
-            if self.app.bot.is_running:
+            if self.app.bot.is_running or self.app.snipper_active:
                 time.sleep(0.5)
                 continue
-                
+
             try:
+                # One screen grab per cycle, matched against all templates.
+                # Grabbing per template was 3x the capture cost and starved the GUI.
+                screen = self.app.detector.capture_gray()
                 for key in ["disconnect", "lobby", "hud"]:
-                    if not self.is_running:
+                    if not self.is_running or self.app.snipper_active:
                         break
-                    if self.app.snipper_active:
-                        continue
-                        
-                    is_detected, confidence, loc, w, h = self.app.detector.detect(key)
+                    is_detected, confidence, loc, w, h = self.app.detector.match(key, screen)
                     self.app.update_live_score(key, confidence, is_detected)
-                    
-                time.sleep(0.5)
-            except Exception:
+
+                # 1s is plenty for a live monitor; template matching a 1080p
+                # frame costs ~90ms per template and starves the GUI at 0.5s.
                 time.sleep(1.0)
+            except Exception:
+                time.sleep(1.5)
 
 
 class App(ctk.CTk):
@@ -1158,30 +1180,35 @@ class App(ctk.CTk):
                 print("[Diagnostic] Ping successful! Internet connectivity is ONLINE.")
             else:
                 print("[Diagnostic] Ping failed! Internet connectivity is OFFLINE.")
-            self.btn_test_ping.configure(state="normal")
-            
+            # Widget updates must go back to the main thread
+            self.after(0, lambda: self.btn_test_ping.configure(state="normal"))
+
         threading.Thread(target=check, daemon=True).start()
 
     def run_diag_scan(self):
         self.btn_test_match.configure(state="disabled")
         print("[Diagnostic] Forcing scan check for loaded templates...")
         def scan():
+            screen = self.detector.capture_gray()
             for key in ["disconnect", "lobby", "hud"]:
-                found, conf, loc, w, h = self.detector.detect(key)
+                found, conf, loc, w, h = self.detector.match(key, screen)
                 self.update_live_score(key, conf, found)
                 print(f"[Diagnostic] Scan target '{key}': Found={found}, Match confidence={conf:.2f} at {loc}")
-            self.btn_test_match.configure(state="normal")
-            
+            self.after(0, lambda: self.btn_test_match.configure(state="normal"))
+
         threading.Thread(target=scan, daemon=True).start()
 
     def open_snipper(self, target_key):
         print(f"[Snipper] Snipping tool launched for target: {target_key}. Press ESC to cancel crop selection.")
         self.snipper_active = True
 
-        # Completely withdraw window to prevent overlap capture
+        # Completely withdraw window to prevent overlap capture, then let the
+        # event loop keep running for the settle delay (a blocking sleep here
+        # froze the whole UI).
         self.withdraw()
-        time.sleep(0.4)
+        self.after(400, lambda: self._launch_snipper(target_key))
 
+    def _launch_snipper(self, target_key):
         def restore():
             # ALWAYS runs, whether the crop was saved or cancelled, so the main
             # window is never left withdrawn (which looks like the app closed).

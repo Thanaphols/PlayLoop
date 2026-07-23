@@ -62,11 +62,24 @@ class TemplateDetector:
         for key in self.filenames:
             self._load_single_template(key)
 
-    def detect(self, target_key):
-        """
-        Captures the screen and matches against the specified template key.
-        Uses mss for high performance, thread-safe screen capture.
-        """
+    def capture_gray(self):
+        """Grabs the primary monitor once as a grayscale frame, or None on error.
+        Reuse one frame across several match() calls instead of re-grabbing per
+        template — screen capture is the expensive part."""
+        try:
+            monitor = self.sct.monitors[1]
+            screenshot = self.sct.grab(monitor)
+            screen_np = np.array(screenshot)
+            return cv2.cvtColor(screen_np, cv2.COLOR_BGRA2GRAY)
+        except Exception as e:
+            print(f"[Detector] Screen capture failed: {e}")
+            return None
+
+    def match(self, target_key, screen_gray):
+        """Matches one template against an already-captured grayscale frame."""
+        if screen_gray is None:
+            return False, 0.0, (0, 0), 0, 0
+
         if target_key not in self.cache:
             if not self._load_single_template(target_key):
                 return False, 0.0, (0, 0), 0, 0
@@ -75,29 +88,22 @@ class TemplateDetector:
         h, w = template.shape[:2]
         threshold = self.thresholds.get(target_key, 0.8)
 
+        # matchTemplate requires the template to fit inside the frame
+        if h > screen_gray.shape[0] or w > screen_gray.shape[1]:
+            return False, 0.0, (0, 0), w, h
+
         try:
-            # Capture the primary monitor using mss
-            monitor = self.sct.monitors[1]
-            screenshot = self.sct.grab(monitor)
-            
-            # Convert mss screenshot to numpy array (BGRA format)
-            screen_np = np.array(screenshot)
-            
-            # Convert BGRA to Grayscale
-            screen_gray = cv2.cvtColor(screen_np, cv2.COLOR_BGRA2GRAY)
-            
-            # Match template
             res = cv2.matchTemplate(screen_gray, template, cv2.TM_CCOEFF_NORMED)
             min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res)
-            
             max_val = max(0.0, min(1.0, float(max_val)))
-            
-            is_found = max_val >= threshold
-            return is_found, max_val, max_loc, w, h
-            
+            return max_val >= threshold, max_val, max_loc, w, h
         except Exception as e:
             print(f"[Detector] Error matching template '{target_key}': {e}")
             return False, 0.0, (0, 0), 0, 0
+
+    def detect(self, target_key):
+        """Captures the screen and matches against the specified template key."""
+        return self.match(target_key, self.capture_gray())
 
     def close(self):
         try:
